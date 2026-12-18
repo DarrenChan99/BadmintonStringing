@@ -5,6 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { q, ensureMigrated } from './db.js';
+import { posthog } from './posthog.js';
 import {
   attachUser, requireAuth, requireOwner,
   hashPassword, verifyPassword,
@@ -151,6 +152,20 @@ app.post('/api/orders', orderLimiter, wrap(async (req, res) => {
   `, values);
 
   const total = rackets.reduce((sum, r) => sum + r.total, 0);
+
+  posthog?.capture({
+    distinctId: batchId,
+    event: 'order_submitted',
+    properties: {
+      racket_count: rackets.length,
+      total_price: total,
+      has_date_needed: !!dateNeeded,
+      has_special_requests: !!specialRequests,
+      providing_string: rackets.map((r) => r.providingString),
+      tension: rackets.map((r) => r.tension),
+    },
+  });
+
   res.status(201).json({ ok: true, ids: rows.map((r) => r.id), id: rows[0].id, total });
 }));
 
@@ -181,12 +196,33 @@ app.post('/api/auth/login', loginLimiter, wrap(async (req, res) => {
 
   const session = await createSession(user.id);
   res.setHeader('Set-Cookie', sessionCookieHeader(session.id, 60 * 60 * 24 * 7, IS_PROD));
+
+  const distinctId = String(user.id);
+  posthog?.identify({
+    distinctId,
+    properties: { $set: { name: user.name, role: user.role } },
+  });
+  posthog?.capture({
+    distinctId,
+    event: 'admin_logged_in',
+    properties: { role: user.role },
+  });
+
   res.json({ ok: true, user: { username: user.username, name: user.name, role: user.role } });
 }));
 
 app.post('/api/auth/logout', wrap(async (req, res) => {
+  const logoutUserId = req.user?.id;
   if (req.sessionId) await destroySession(req.sessionId);
   res.setHeader('Set-Cookie', sessionCookieHeader('', 0, IS_PROD));
+
+  if (logoutUserId) {
+    posthog?.capture({
+      distinctId: String(logoutUserId),
+      event: 'admin_logged_out',
+    });
+  }
+
   res.json({ ok: true });
 }));
 
@@ -207,6 +243,13 @@ app.patch('/api/admin/orders/:id', requireAuth, wrap(async (req, res) => {
   if (!Number.isInteger(id) || !status) return res.status(400).json({ error: 'Invalid request' });
   const r = await q('UPDATE orders SET status = $1 WHERE id = $2', [status, id]);
   if (!r.rowCount) return res.status(404).json({ error: 'Order not found' });
+
+  posthog?.capture({
+    distinctId: String(req.user.id),
+    event: 'order_status_updated',
+    properties: { order_id: id, new_status: status },
+  });
+
   res.json({ ok: true });
 }));
 
@@ -215,6 +258,13 @@ app.delete('/api/admin/orders/:id', requireAuth, wrap(async (req, res) => {
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid request' });
   const r = await q('DELETE FROM orders WHERE id = $1', [id]);
   if (!r.rowCount) return res.status(404).json({ error: 'Order not found' });
+
+  posthog?.capture({
+    distinctId: String(req.user.id),
+    event: 'order_deleted',
+    properties: { order_id: id },
+  });
+
   res.json({ ok: true });
 }));
 
@@ -264,6 +314,11 @@ app.post('/api/admin/string-stock', requireAuth, wrap(async (req, res) => {
       'INSERT INTO string_stock (name, description) VALUES ($1,$2) RETURNING *',
       [name, description]
     );
+    posthog?.capture({
+      distinctId: String(req.user.id),
+      event: 'string_stock_added',
+      properties: { string_name: name },
+    });
     res.status(201).json({ ok: true, string: rows[0] });
   } catch (e) {
     if (e?.code === '23505') return res.status(409).json({ error: 'That string is already on the list.' });
@@ -302,6 +357,16 @@ app.patch('/api/admin/string-stock/:id', requireAuth, wrap(async (req, res) => {
     throw e;
   }
   if (!r.rowCount) return res.status(404).json({ error: 'Not found' });
+
+  posthog?.capture({
+    distinctId: String(req.user.id),
+    event: 'string_stock_updated',
+    properties: {
+      string_id: id,
+      fields_changed: sets.map((s) => s.split(' ')[0]),
+    },
+  });
+
   res.json({ ok: true });
 }));
 
@@ -310,6 +375,13 @@ app.delete('/api/admin/string-stock/:id', requireAuth, wrap(async (req, res) => 
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid request' });
   const r = await q('DELETE FROM string_stock WHERE id = $1', [id]);
   if (!r.rowCount) return res.status(404).json({ error: 'Not found' });
+
+  posthog?.capture({
+    distinctId: String(req.user.id),
+    event: 'string_stock_deleted',
+    properties: { string_id: id },
+  });
+
   res.json({ ok: true });
 }));
 
@@ -330,6 +402,13 @@ app.post('/api/admin/banners', requireAuth, wrap(async (req, res) => {
     'INSERT INTO banners (message, active, show_home, show_booking) VALUES ($1,$2,$3,$4) RETURNING *',
     [message, active, showHome, showBooking]
   );
+
+  posthog?.capture({
+    distinctId: String(req.user.id),
+    event: 'banner_created',
+    properties: { active, show_home: showHome, show_booking: showBooking },
+  });
+
   res.status(201).json({ ok: true, banner: rows[0] });
 }));
 
@@ -363,6 +442,13 @@ app.patch('/api/admin/banners/:id', requireAuth, wrap(async (req, res) => {
   params.push(id);
   const r = await q(`UPDATE banners SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
   if (!r.rowCount) return res.status(404).json({ error: 'Not found' });
+
+  posthog?.capture({
+    distinctId: String(req.user.id),
+    event: 'banner_updated',
+    properties: { banner_id: id, fields_changed: sets.map((s) => s.split(' ')[0]) },
+  });
+
   res.json({ ok: true });
 }));
 
@@ -394,6 +480,11 @@ app.post('/api/admin/users', requireOwner, wrap(async (req, res) => {
       'INSERT INTO users (username, name, password_hash, role) VALUES ($1,$2,$3,$4) RETURNING id',
       [username, name, hashPassword(password), 'admin']
     );
+    posthog?.capture({
+      distinctId: String(req.user.id),
+      event: 'admin_user_created',
+      properties: { new_user_role: 'admin' },
+    });
     res.status(201).json({ ok: true, id: rows[0].id });
   } catch (e) {
     if (e?.code === '23505') return res.status(409).json({ error: 'That username is already taken.' });
@@ -409,6 +500,13 @@ app.delete('/api/admin/users/:id', requireOwner, wrap(async (req, res) => {
   if (!rows[0]) return res.status(404).json({ error: 'User not found' });
   if (rows[0].role === 'owner') return res.status(400).json({ error: 'The owner account cannot be deleted.' });
   await q('DELETE FROM users WHERE id = $1', [id]); // sessions cascade
+
+  posthog?.capture({
+    distinctId: String(req.user.id),
+    event: 'admin_user_deleted',
+    properties: { deleted_user_id: id, deleted_user_role: rows[0].role },
+  });
+
   res.json({ ok: true });
 }));
 
@@ -429,8 +527,9 @@ app.use(express.static(path.join(__dirname, '..', 'public'), { extensions: ['htm
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 
 // error handler: never leak internals
-app.use((err, _req, res, _next) => {
+app.use((err, req, res, _next) => {
   console.error(err);
+  posthog?.captureException(err, req.user?.id ? String(req.user.id) : undefined);
   if (res.headersSent) return;
   res.status(500).json({ error: 'Something went wrong on our end - please try again.' });
 });
